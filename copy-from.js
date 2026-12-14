@@ -17,6 +17,8 @@ class CopyStreamQuery extends Writable {
     this.cb_CopyInResponse = null
     this.cb_ReadyForQuery = null
     this.cb_destroy = null
+    this._errored = false
+    this._drainListeners = []
     this.cork()
   }
 
@@ -64,14 +66,16 @@ class CopyStreamQuery extends Writable {
     // send a CopyFail message that will rollback the COPY operation.
     // the cb will be called only after the ErrorResponse message is received
     // from the backend
-    if (this.cb_ReadyForQuery) return cb(err)
+    if (this.cb_ReadyForQuery || this._errored) return cb(err)
     this.cb_destroy = cb
     const msg = err ? err.message : 'NODE-PG-COPY-STREAMS destroy() was called'
     const self = this
     const done = function () {
+      if (!self.connection) return
       self.connection.sendCopyFail(msg)
     }
 
+    this._removeDrainListeners()
     this.chunks = []
     if (this._gotCopyInResponse) {
       return this.flush(done)
@@ -80,9 +84,11 @@ class CopyStreamQuery extends Writable {
   }
 
   _final(cb) {
+    if (this._errored) return
     this.cb_ReadyForQuery = cb
     const self = this
     const done = function () {
+      if (!self.connection) return
       const Int32Len = 4
       const finBuffer = Buffer.from([code.CopyDone, 0, 0, 0, Int32Len])
       self.connection.stream.write(finBuffer)
@@ -94,36 +100,71 @@ class CopyStreamQuery extends Writable {
     this.cb_CopyInResponse = done
   }
 
+  _removeDrainListeners() {
+    if (this.connection && this.connection.stream && this._drainListeners.length) {
+      for (const listener of this._drainListeners) {
+        this.connection.stream.removeListener('drain', listener)
+      }
+    }
+    this._drainListeners = []
+  }
+
   flush(callback) {
+    if (!this.connection) {
+      this.chunks = []
+      return
+    }
     let chunk
     let ok = true
-    while (ok && (chunk = this.chunks.shift())) {
+    while (ok && this.connection && (chunk = this.chunks.shift())) {
       ok = this.flushChunk(chunk.chunk)
+    }
+    if (!this.connection) {
+      this.chunks = []
+      return
     }
     if (callback) {
       if (ok) {
         callback()
       } else {
-        if (this.chunks.length) {
-          this.connection.stream.once('drain', this.flush.bind(this, callback))
-        } else {
-          this.connection.stream.once('drain', callback)
+        const onDrain = () => {
+          const idx = this._drainListeners.indexOf(onDrain)
+          if (idx !== -1) this._drainListeners.splice(idx, 1)
+          if (!this.connection) {
+            this.chunks = []
+            return
+          }
+          if (this.chunks.length) {
+            this.flush(callback)
+          } else {
+            callback()
+          }
         }
+        this._drainListeners.push(onDrain)
+        this.connection.stream.once('drain', onDrain)
       }
     }
   }
 
   flushChunk(chunk) {
+    if (!this.connection) return false
     const Int32Len = 4
     const lenBuffer = Buffer.from([code.CopyData, 0, 0, 0, 0])
     lenBuffer.writeUInt32BE(chunk.length + Int32Len, 1)
     this.connection.stream.write(lenBuffer)
+    if (!this.connection) return false
     return this.connection.stream.write(chunk)
   }
 
   handleError(e) {
     // clear `pg` timeout mechanism
     this.callback()
+
+    this._errored = true
+    this._removeDrainListeners()
+    this.chunks = []
+    this.cb_CopyInResponse = null
+    this.connection = null
 
     if (this.cb_destroy) {
       const cb = this.cb_destroy
@@ -132,7 +173,6 @@ class CopyStreamQuery extends Writable {
     } else {
       this.emit('error', e)
     }
-    this.connection = null
   }
 
   handleCopyInResponse(connection) {
@@ -167,6 +207,7 @@ class CopyStreamQuery extends Writable {
     // clear `pg` timeout mechanism
     this.callback()
 
+    this._removeDrainListeners()
     this.cb_ReadyForQuery()
     this.connection = null
   }

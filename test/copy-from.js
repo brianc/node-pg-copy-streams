@@ -4,7 +4,7 @@ const assert = require('assert')
 
 const _ = require('lodash')
 const pg = require('pg')
-const { finished, pipeline, PassThrough } = require('stream')
+const { finished, pipeline, PassThrough, Writable } = require('stream')
 const { promisify } = require('util')
 const { spawn } = require('child_process')
 
@@ -437,6 +437,191 @@ describe('copy-from', () => {
           })
         })
       })
+    })
+  })
+
+  describe('unit tests', () => {
+    function createMockConnection(options = {}) {
+      let pendingWriteCallbacks = []
+      const pgStream = new Writable({
+        highWaterMark: options.highWaterMark || 1,
+        write(chunk, encoding, callback) {
+          if (options.onWrite) {
+            options.onWrite(chunk, encoding, callback)
+          } else {
+            pendingWriteCallbacks.push(callback)
+          }
+        },
+      })
+
+      return {
+        stream: pgStream,
+        query: () => {},
+        sendCopyFail: () => {},
+        drain() {
+          const callbacks = pendingWriteCallbacks
+          pendingWriteCallbacks = []
+          for (const cb of callbacks) {
+            cb()
+          }
+        },
+      }
+    }
+
+    it('does not throw when socket drains buffered writes after handleError (issue #171)', (done) => {
+      const connection = createMockConnection({ highWaterMark: 1 })
+      const stream = copy('COPY numbers FROM STDIN', { highWaterMark: 16 })
+      const errors = []
+      let finishedEmitted = false
+
+      stream.on('error', (err) => errors.push(err))
+      stream.on('finish', () => {
+        finishedEmitted = true
+      })
+
+      stream.submit(connection)
+      stream.handleCopyInResponse(connection)
+
+      // First write triggers backpressure on connection.stream and registers a drain listener
+      stream.write(Buffer.from('1\n'))
+      // Subsequent writes are buffered in the Writable stream to be flushed via _writev on drain
+      stream.write(Buffer.from('2\n'))
+      stream.write(Buffer.from('3\n'))
+
+      // Simulate PostgreSQL ErrorResponse (e.g. No space left on device) before socket drains
+      stream.handleError(new Error('No space left on device'))
+      assert.equal(connection.stream.listenerCount('drain'), 0)
+
+      // Socket drains after handleError has cleared this.connection
+      connection.drain()
+
+      setImmediate(() => {
+        assert.equal(errors.length, 1)
+        assert.equal(errors[0].message, 'No space left on device')
+        assert.equal(finishedEmitted, false)
+        done()
+      })
+    })
+
+    it('does not throw when socket drains remaining chunks after handleError', (done) => {
+      const connection = createMockConnection({ highWaterMark: 1 })
+      const stream = copy('COPY numbers FROM STDIN', { highWaterMark: 16 })
+      const errors = []
+
+      stream.on('error', (err) => errors.push(err))
+
+      stream.submit(connection)
+      // Queue multiple chunks before CopyInResponse so flush() has remaining chunks on backpressure
+      stream.write(Buffer.from('1\n'))
+      stream.write(Buffer.from('2\n'))
+      stream.write(Buffer.from('3\n'))
+      stream.handleCopyInResponse(connection)
+
+      stream.handleError(new Error('No space left on device'))
+      assert.equal(connection.stream.listenerCount('drain'), 0)
+
+      connection.drain()
+
+      setImmediate(() => {
+        assert.equal(errors.length, 1)
+        assert.equal(errors[0].message, 'No space left on device')
+        done()
+      })
+    })
+
+    it('does not throw on write(), end(), or destroy() after handleError', (done) => {
+      const connection = createMockConnection({ highWaterMark: 1024 })
+      const stream = copy('COPY numbers FROM STDIN')
+      const errors = []
+      let finishedEmitted = false
+
+      stream.on('error', (err) => errors.push(err))
+      stream.on('finish', () => {
+        finishedEmitted = true
+      })
+
+      stream.submit(connection)
+      stream.handleCopyInResponse(connection)
+      stream.handleError(new Error('No space left on device'))
+
+      stream.write(Buffer.from('1\n'))
+      stream.end(Buffer.from('2\n'))
+      stream.destroy()
+
+      setImmediate(() => {
+        assert.equal(errors.length, 1)
+        assert.equal(errors[0].message, 'No space left on device')
+        assert.equal(finishedEmitted, false)
+        done()
+      })
+    })
+
+    it('does not throw if connection.stream.write synchronously triggers handleError', (done) => {
+      const stream = copy('COPY numbers FROM STDIN')
+      const errors = []
+      let writeCount = 0
+
+      stream.on('error', (err) => errors.push(err))
+
+      const connection = createMockConnection({
+        highWaterMark: 1024,
+        onWrite(chunk, encoding, callback) {
+          writeCount++
+          if (writeCount === 1) {
+            stream.handleError(new Error('socket closed'))
+          }
+          callback()
+        },
+      })
+
+      stream.submit(connection)
+      stream.handleCopyInResponse(connection)
+      stream.write(Buffer.from('1\n'))
+
+      setImmediate(() => {
+        assert.equal(errors.length, 1)
+        assert.equal(errors[0].message, 'socket closed')
+        done()
+      })
+    })
+
+    it('still flushes all chunks across backpressure drain events in normal operation', (done) => {
+      const written = []
+      const connection = createMockConnection({ highWaterMark: 1 })
+      const origWrite = connection.stream._write.bind(connection.stream)
+      connection.stream._write = function (chunk, encoding, callback) {
+        written.push(chunk)
+        return origWrite(chunk, encoding, callback)
+      }
+
+      const stream = copy('COPY numbers FROM STDIN', { highWaterMark: 16 })
+      stream.on('finish', () => {
+        const payload = Buffer.concat(written)
+        assert(payload.includes(Buffer.from('1\n')))
+        assert(payload.includes(Buffer.from('2\n')))
+        assert(payload.includes(Buffer.from('3\n')))
+        assert.equal(connection.stream.listenerCount('drain'), 0)
+        done()
+      })
+
+      stream.submit(connection)
+      stream.handleCopyInResponse(connection)
+
+      stream.write(Buffer.from('1\n'))
+      stream.write(Buffer.from('2\n'))
+      stream.end(Buffer.from('3\n'))
+
+      // Drain until CopyDone frame (0x63, 0, 0, 0, 4) has been written
+      const drainLoop = () => {
+        connection.drain()
+        const last = written[written.length - 1]
+        if (last && last.length === 5 && last[0] === 0x63) {
+          stream.handleReadyForQuery()
+        } else {
+          setImmediate(drainLoop)
+        }
+      }
+      setImmediate(drainLoop)
     })
   })
 })

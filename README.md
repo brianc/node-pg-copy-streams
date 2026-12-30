@@ -24,7 +24,7 @@ If you're not familiar with the feature (I wasn't either) you can read this for 
 
 ```js
 var { Pool } = require('pg')
-var { to as copyTo } = require('pg-copy-streams')
+var { to: copyTo } = require('pg-copy-streams')
 
 var pool = new Pool()
 
@@ -59,7 +59,7 @@ _Important_: When copying data out of postgresql, postgresql will chunk the data
 ```js
 var fs = require('node:fs')
 var { Pool } = require('pg')
-var { from as copyFrom } = require('pg-copy-streams')
+var { from: copyFrom } = require('pg-copy-streams')
 
 var pool = new Pool()
 
